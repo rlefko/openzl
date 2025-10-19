@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package sample;
+
+message Person {
+    string name = 1;
+    int32 age = 2;
+    string email = 3;
+    repeated string phone_numbers = 4;
+
+    message Address {
+        string street = 1;
+        string city = 2;
+        string state = 3;
+        string zip_code = 4;
+    }
+
+    Address address = 5;
+}
+
+message AddressBook {
+    repeated Person people = 1;
+}

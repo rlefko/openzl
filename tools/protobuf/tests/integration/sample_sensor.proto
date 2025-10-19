@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package sensor;
+
+message Reading {
+    double temperature = 1;
+    double humidity = 2;
+    double pressure = 3;
+    int64 timestamp_ms = 4;
+    string sensor_id = 5;
+}
+
+message SensorData {
+    repeated Reading readings = 1;
+    string location = 2;
+}
