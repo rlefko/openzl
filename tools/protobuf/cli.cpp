@@ -13,6 +13,8 @@
 #include "tools/io/InputSet.h"
 #include "tools/io/InputSetBuilder.h"
 #include "tools/io/OutputFile.h"
+#include "tools/protobuf/DescriptorLoader.h"
+#include "tools/protobuf/DynamicMessageHelper.h"
 #include "tools/protobuf/ProtoDeserializer.h"
 #include "tools/protobuf/ProtoSerializer.h"
 #ifdef OPENZL_BUCK_BUILD
@@ -31,13 +33,17 @@ using JsonPrintOptions   = google::protobuf::util::JsonPrintOptions;
 using JsonParseOptions   = google::protobuf::util::JsonParseOptions;
 using nano               = std::chrono::nanoseconds;
 
-std::string kInput      = "input";
-std::string kOutput     = "output";
-std::string kInputType  = "input-protocol";
-std::string kOutputType = "output-protocol";
-std::string kCheck      = "check";
-std::string kNumIters   = "num-iters";
-std::string kCompressor = "compressor";
+std::string kInput       = "input";
+std::string kOutput      = "output";
+std::string kInputType   = "input-protocol";
+std::string kOutputType  = "output-protocol";
+std::string kCheck       = "check";
+std::string kNumIters    = "num-iters";
+std::string kCompressor  = "compressor";
+std::string kProto       = "proto";
+std::string kDescriptor  = "descriptor";
+std::string kProtoPath   = "proto_path";
+std::string kMessageType = "message_type";
 
 enum Cmd : int {
     UNSPECIFIED = 0,
@@ -91,8 +97,10 @@ std::string ext(Protocol protocol)
     throw std::runtime_error("Invalid protocol!");
 }
 
-std::string
-serialize(const Schema& obj, Protocol protocol, ProtoSerializer& serializer)
+std::string serialize(
+        const google::protobuf::Message& obj,
+        Protocol protocol,
+        ProtoSerializer& serializer)
 {
     std::string serialized;
     if (protocol == Protocol::Proto) {
@@ -110,12 +118,12 @@ serialize(const Schema& obj, Protocol protocol, ProtoSerializer& serializer)
     return serialized;
 }
 
-Schema deserialize(
+void deserialize(
         const std::string& serialized,
         Protocol protocol,
-        ProtoDeserializer& deserializer)
+        ProtoDeserializer& deserializer,
+        google::protobuf::Message& obj)
 {
-    Schema obj;
     if (protocol == Protocol::Proto) {
         obj.ParseFromString(serialized);
     } else if (protocol == Protocol::ZL) {
@@ -125,7 +133,6 @@ Schema deserialize(
                 serialized, &obj, JsonParseOptions());
         ZL_REQUIRE(status.ok(), "Failed to parse JSON: %s", status.message());
     }
-    return obj;
 }
 
 /**
@@ -141,6 +148,49 @@ class Args {
                          .build();
         inputType =
                 parseProtocol(args.globalFlag(kInputType).value_or("proto"));
+
+        // Handle runtime schema loading
+        if (args.globalHasFlag(kProto) || args.globalHasFlag(kDescriptor)) {
+            useDynamicSchema = true;
+
+            // Load descriptor
+            DescriptorLoader loader;
+
+            // Add proto path if specified (single path for now)
+            if (args.globalHasFlag(kProtoPath)) {
+                loader.addProtoPath(args.globalRequiredFlag(kProtoPath));
+            }
+            // Always add current directory
+            loader.addProtoPath(".");
+
+            // Load from .proto or .desc file
+            std::unique_ptr<google::protobuf::DescriptorPool> pool;
+            if (args.globalHasFlag(kProto)) {
+                auto proto_file = args.globalRequiredFlag(kProto);
+                ZL_LOG(ALWAYS, "Loading .proto file: %s", proto_file.c_str());
+                pool = loader.loadProtoFile(proto_file);
+            } else {
+                auto desc_file = args.globalRequiredFlag(kDescriptor);
+                ZL_LOG(ALWAYS,
+                       "Loading descriptor file: %s",
+                       desc_file.c_str());
+                pool = loader.loadDescriptorFile(desc_file);
+            }
+
+            // Create message helper
+            messageHelper = std::make_unique<DynamicMessageHelper>(
+                    std::move(pool));
+
+            // Get message type name
+            if (!args.globalHasFlag(kMessageType)) {
+                throw std::runtime_error(
+                        "Runtime schema loading requires --message_type flag");
+            }
+            messageTypeName = args.globalRequiredFlag(kMessageType);
+        } else {
+            useDynamicSchema = false;
+        }
+
         if (args.globalHasFlag(kCompressor)) {
             auto file = std::make_unique<tools::io::InputFile>(
                     args.globalRequiredFlag(kCompressor));
@@ -150,10 +200,31 @@ class Args {
         }
     };
 
+    // Create a new message instance (dynamic or static)
+    std::unique_ptr<google::protobuf::Message> newMessage()
+    {
+        if (useDynamicSchema) {
+            // Return raw pointer wrapped in unique_ptr (don't take ownership
+            // from helper)
+            auto* msg = messageHelper->newMessage(messageTypeName);
+            // Create a copy since we don't own the message from helper
+            return std::unique_ptr<google::protobuf::Message>(
+                    msg->New());
+        } else {
+            // Use compile-time Schema
+            return std::make_unique<Schema>();
+        }
+    }
+
     std::unique_ptr<tools::io::InputSet> inputs;
     Protocol inputType;
     ProtoSerializer serializer;
     ProtoDeserializer deserializer;
+
+    // Runtime schema support
+    bool useDynamicSchema = false;
+    std::unique_ptr<DynamicMessageHelper> messageHelper;
+    std::string messageTypeName;
 };
 
 class BenchmarkArgs : public Args {
@@ -238,29 +309,33 @@ int handleBenchmark(BenchmarkArgs args)
         total_inputs++;
         // Deserialize object with the input protocol
         const auto contents = std::string(input->contents());
-        auto obj = deserialize(contents, args.inputType, args.deserializer);
+        auto obj            = args.newMessage();
+        deserialize(contents, args.inputType, args.deserializer, *obj);
+
         for (auto protocol : { Protocol::Proto, Protocol::ZL }) {
             // Get the serialized size of the object with the chosen
             // protocol
-            auto serialized = serialize(obj, protocol, args.serializer);
-            auto deserialized =
-                    deserialize(serialized, protocol, args.deserializer);
+            auto serialized = serialize(*obj, protocol, args.serializer);
+
+            auto deserialized = args.newMessage();
+            deserialize(serialized, protocol, args.deserializer, *deserialized);
             serialized_size[protocol] += serialized.size();
 
             // Check if the round trip is correct
             ZL_REQUIRE(
-                    MessageDifferencer::Equivalent(obj, deserialized),
+                    MessageDifferencer::Equivalent(*obj, *deserialized),
                     "Round trip check failed!");
 
             // Benchmark serialization and deserialization speeds
             const auto serialization_start = std::chrono::steady_clock::now();
             for (size_t n = 0; n < args.numIters; ++n) {
-                auto val = serialize(deserialized, protocol, args.serializer);
+                auto val = serialize(*deserialized, protocol, args.serializer);
             }
             const auto serialization_end     = std::chrono::steady_clock::now();
             const auto deserialization_start = std::chrono::steady_clock::now();
             for (size_t n = 0; n < args.numIters; ++n) {
-                auto val = deserialize(serialized, protocol, args.deserializer);
+                auto temp_msg = args.newMessage();
+                deserialize(serialized, protocol, args.deserializer, *temp_msg);
             }
             const auto deserialization_end = std::chrono::steady_clock::now();
             cdur[protocol] += serialization_end - serialization_start;
@@ -283,16 +358,17 @@ int handleSerialize(SerializeArgs args)
 
         // Deserialize and serialize the protobuf object with the chosen
         // protocol
-        auto obj = deserialize(contents, args.inputType, args.deserializer);
-        auto serialized = serialize(obj, args.outputType, args.serializer);
+        auto obj = args.newMessage();
+        deserialize(contents, args.inputType, args.deserializer, *obj);
+        auto serialized = serialize(*obj, args.outputType, args.serializer);
         ZL_LOG(ALWAYS, "Serialized to %d bytes!", serialized.size());
 
         // Check if the round trip is correct
         if (args.check) {
-            auto deserialized =
-                    deserialize(serialized, args.outputType, args.deserializer);
+            auto deserialized = args.newMessage();
+            deserialize(serialized, args.outputType, args.deserializer, *deserialized);
             ZL_REQUIRE(
-                    MessageDifferencer::Equivalent(obj, deserialized),
+                    MessageDifferencer::Equivalent(*obj, *deserialized),
                     "Round trip check failed!");
             ZL_LOG(ALWAYS, "Round trip check passed!");
         };
@@ -312,17 +388,18 @@ int handleSerialize(SerializeArgs args)
 
 int handleTrain(TrainArgs args)
 {
-    std::vector<Schema> schemas;
+    std::vector<std::unique_ptr<google::protobuf::Message>> messages;
     for (auto& input : *args.inputs) {
         const auto contents = std::string(input->contents());
-        schemas.emplace_back(
-                deserialize(contents, args.inputType, args.deserializer));
+        auto msg            = args.newMessage();
+        deserialize(contents, args.inputType, args.deserializer, *msg);
+        messages.push_back(std::move(msg));
     }
 
-    std::vector<training::MultiInput> samples(schemas.size());
-    for (size_t i = 0; i < schemas.size(); i++) {
+    std::vector<training::MultiInput> samples(messages.size());
+    for (size_t i = 0; i < messages.size(); i++) {
         samples[i] = training::MultiInput(
-                args.serializer.getTrainingInputs(schemas[i]));
+                args.serializer.getTrainingInputs(*messages[i]));
     }
 
     auto compressor = args.serializer.getCompressor();
@@ -365,6 +442,29 @@ int main(int argc, char** argv)
             'c',
             true,
             "An optional compressor to use for the ZL protocol.");
+
+    // Runtime schema flags
+    parser.addGlobalFlag(
+            kProto,
+            'p',
+            true,
+            "Load .proto file at runtime (requires --message_type)");
+    parser.addGlobalFlag(
+            kDescriptor,
+            'd',
+            true,
+            "Load .desc descriptor file at runtime (requires --message_type)");
+    parser.addGlobalFlag(
+            kProtoPath,
+            0,
+            true,
+            "Add search path for .proto imports (like protoc --proto_path)");
+    parser.addGlobalFlag(
+            kMessageType,
+            'm',
+            true,
+            "Fully qualified message type name (required with --proto or "
+            "--descriptor)");
 
     // serialize
     parser.addCommand(Cmd::SERIALIZE, "serialize", 's');
